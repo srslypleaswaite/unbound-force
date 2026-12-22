@@ -55,7 +55,7 @@ func TestCommandContracts_TriageIssue(t *testing.T) {
 		{name: "fixed base vector", all: []string{"coverage regression", "text_bytes: 19", "60a7be4394be0186439a588e93c57dc9095c1b96f42f27464dbfeb2ce5cfdbf5"}},
 		{name: "fixed boundary vectors", all: []string{"4096", "4f30e0423cec84abfc13ae44c9fe73dde044a0852c5492884e52ba020f7b8275", "4097", "19c10c78070cae1fb718628a7e276ed1b9d05d7d3f017bfb32d09bc309aa7207", "32768", "5e06dbe70b16a7d00fb864d511e8542bfdbc1473275d33076f33d5a917be0168", "32769", "15b20fab5e843a6526a81d7809f0c847f1aa237408cd6351b8c2c997d71ae3fe"}},
 		{name: "six review universe", all: []string{"six known review-capable personas", "`divisor-adversary`", "`divisor-architect`", "`divisor-curator`", "`divisor-guard`", "`divisor-sre`", "`divisor-testing`"}},
-		{name: "triage planner invocation", all: []string{"mode: \"triage\"", "full: false", "augment: false", "`dispatch_review_runs` once with all required inputs"}},
+		{name: "triage planner invocation", all: []string{"mode: \"triage\"", "full: false", "no `augment` field", "`dispatch_review_runs` once with all required inputs"}},
 		{name: "one vote per persona", all: []string{"consolidate successful model runs into exactly one assessment per persona", "raw model runs never become independent panel votes", "persona with no successful run produces no persona vote"}},
 		{name: "two-stage three-rule majority", all: []string{"three-rule majority in order", "first to the successful model-run verdicts for each persona", "then again to the resulting persona verdicts", "needs-clarification majority", "exclude needs-clarification", "tie-breaking"}},
 		{name: "failed runs are non-voting", all: []string{"failed and non-success terminal runs do not vote", "failure is not dissent", "must not create assessments, findings, or advisories"}},
@@ -152,6 +152,18 @@ func TestCommandContracts_TriageIssuePostingStructure(t *testing.T) {
 	}
 }
 
+// TestCommandContracts_FinaleCIWatchTimeout pins /uf.finale's handling of
+// a CI watch that ends with checks still pending (issue #1577): finale
+// reports them and returns to main instead of waiting on the feature
+// branch, and other CI poll failures stop as unknown state.
+func TestCommandContracts_FinaleCIWatchTimeout(t *testing.T) {
+	assertCommandCopies(t, "uf.finale.md", true, []commandClause{
+		{name: "pending checks return to main", all: []string{"code `CI_POLL_TIMEOUT`): CI is still running.", "proceed to step 8 with the checks-pending flag; never leave the checkout on the feature branch to keep waiting."}},
+		{name: "other poll failures stop", all: []string{"`GH_CLI_ERROR`, `INVALID_PR_NUMBER`, `PR_NOT_FOUND`, or `CI_POLL_ERROR`", "check state is unknown, not pending."}},
+		{name: "pending summary", all: []string{"`**Checks:** still running when the CI watch ended`"}},
+	})
+}
+
 // TestCommandContracts_RunPipelinePlanTimeoutRecovery pins the
 // delegation-timeout-budgets recovery protocol (issue #930): the
 // /uf.unleash delegation runs at the command-path ceiling, and timeout
@@ -161,7 +173,7 @@ func TestCommandContracts_RunPipelinePlanTimeoutRecovery(t *testing.T) {
 		{name: "command-path ceiling", all: []string{"set `timeout: 14400000`", "omit `idle_timeout`", "nested delegations inside the child are clamped to its remaining budget"}},
 		{name: "timeout envelope fields", all: []string{"**delegation timeout recovery**", "`timeout` object (`kind`, `child_active`, `pending_question`, `running_tool`)", "`resume` (`last_checkpoint_step`, `completed_steps`)"}},
 		{name: "branch on timeout kind", all: []string{"`timeout.pending_question: true`", "apply gate-timeout recovery", "`timeout.kind: \"idle\"` without a pending question", "re-delegate the same command once as a resume", "the re-run is effectively a fresh start", "a second idle timeout on the same item routes through the blocked-item protocol", "`timeout.kind: \"wall_clock\"`", "`timeout.kind: \"budget\"`"}},
-		{name: "finale idle window", all: []string{"set `timeout: 600000` (10 minutes) and `idle_timeout: 300000` (5 minutes)"}},
+		{name: "finale idle window", all: []string{"set `timeout: 1500000` (25 minutes) and `idle_timeout: 300000` (5 minutes)", "`uf_finale_ci_poll` waits up to 15 minutes"}},
 		{name: "no fresh restart", all: []string{"when `resume.last_checkpoint_step` is non-null, never restart the item fresh on `main`"}},
 	}
 
@@ -170,6 +182,11 @@ func TestCommandContracts_RunPipelinePlanTimeoutRecovery(t *testing.T) {
 	for _, copy := range loadCommandCopies(t, "uf.run-pipeline-plan.md", true) {
 		if strings.Contains(normalizeCommandText(copy.text), "set `timeout: 1800000`") {
 			t.Errorf("%s: stale 30-minute /uf.unleash delegation timeout remains", copy.name)
+		}
+		// Issue #1577: a 10-minute finale wall clock is shorter than
+		// finale's own 15-minute CI watch.
+		if strings.Contains(normalizeCommandText(copy.text), normalizeCommandText("`timeout: 600000`")) {
+			t.Errorf("%s: stale 10-minute /uf.finale delegation timeout remains", copy.name)
 		}
 	}
 }
@@ -283,7 +300,7 @@ func TestCommandContracts_AddressFeedback(t *testing.T) {
 	clauses := []commandClause{
 		{name: "tier one preserved", all: []string{"**tier 1 (direct)**", "single file affected", "clear match to a convention pack rule", "no security implications", "no architectural implications"}},
 		{name: "deployment fallback preserved", all: []string{"fallback (unchanged)", "if no divisor agents are deployed", "fall back to the existing tier 1 assessment", "distinct from a planned tier 2 dispatch whose runs fail", "must not silently fall back to tier 1"}},
-		{name: "tier two planner", all: []string{"advisor-backed tier 2 dispatch", "mode: \"feedback\"", "full: false", "augment: false", "plan_review_dispatch", "`dispatch_review_runs` once per tier 2 feedback item"}},
+		{name: "tier two planner", all: []string{"advisor-backed tier 2 dispatch", "mode: \"feedback\"", "full: false", "no `augment` field", "plan_review_dispatch", "`dispatch_review_runs` once per tier 2 feedback item"}},
 		{name: "immutable feedback signal", all: []string{"freeze this exact immutable input context", "deterministic feedback change signal", "exact same signal for planning, every child prompt, consolidation, and finalization", "do not reuse a plan when the item, context, affected files, categories, or triage data differ"}},
 		{name: "one vote per persona", all: []string{"collapse all successful runs for the same persona to exactly one persona recommendation", "fan-out never creates extra persona votes"}},
 		{name: "strictest recommendation", all: []string{"any successful run says `accept`, that persona says `accept`", "any `accept` yields native `accept`", "`accept` is stricter than `author-decides`"}},

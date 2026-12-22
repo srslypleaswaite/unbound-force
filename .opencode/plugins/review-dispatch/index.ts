@@ -105,6 +105,7 @@ import {
   type ReviewerManifest,
   type YamlParser,
 } from "../../lib/reviewer-manifest.js"
+import { normalizeDisabledSpec } from "../../lib/review-matrix-disabled.js"
 import {
   appendSpecReviewIterationToState,
   readSpecReviewGateRecord,
@@ -251,6 +252,25 @@ const RunsSchema = z
   })
   .strict()
 
+// specs/038 FR-001: the matrix `disabled` key is either a flat agent
+// array suppressing every listed agent in all four dispatch modes, or a
+// per-mode map suppressing only the modes that list the agent. The shapes
+// are type-disjoint (array vs object), mirroring the v3 JSON schema's
+// disabledSpec oneOf. Normalization of the validated value lives in the
+// shared twin lib/review-matrix-disabled.ts (normalizeDisabledSpec); the
+// schema here only enforces the shape.
+const DisabledSpecSchema = z.union([
+  AgentArraySchema,
+  z
+    .object({
+      code: AgentArraySchema.optional(),
+      spec: AgentArraySchema.optional(),
+      triage: AgentArraySchema.optional(),
+      feedback: AgentArraySchema.optional(),
+    })
+    .strict(),
+])
+
 const RiskAugmentationSchema = z
   .object({
     enabled: z.boolean(),
@@ -301,6 +321,7 @@ const ReviewMatrixSchema = z
     always: AgentProfileMapSchema.optional(),
     advisor: ModeAgentMapSchema.optional(),
     runs: RunsSchema.optional(),
+    disabled: DisabledSpecSchema.optional(),
     risk_augmentation: RiskAugmentationSchema.optional(),
     limits: LimitsSchema.optional(),
   })
@@ -401,7 +422,10 @@ const PlanInputSchema = z
     mode: z.enum(["code", "specs", "triage", "feedback", "test"]),
     discovered_agents: uniqueArray(AgentNameSchema, 64),
     full: z.boolean().optional().default(false),
-    augment: z.boolean().optional().default(false),
+    // Omitted: follow the matrix's risk_augmentation.enabled (#1561).
+    // augment: false suppresses matrix-enabled augmentation for this
+    // plan; augment: true never enables it against a disabled matrix.
+    augment: z.boolean().optional(),
     changed_files: z.array(ChangedFileSchema).max(100_000).optional(),
     issue: IssueContentSchema.optional(),
   })
@@ -835,6 +859,21 @@ function dispatchSessionDir(correlationId: string): string {
   return join(tmpdir(), "opencode", `dispatch-${correlationId}`)
 }
 
+/**
+ * Active run-file name for one plan entry. A plan may include the same agent
+ * more than once (risk augmentation adds a second run of an agent already
+ * planned, at sequence 2), so the name carries the entry's sequence: keyed by
+ * agent alone, concurrent same-agent runs overwrote each other and the
+ * finalizer failed closed with "included plan entry <agent>/1 has no run".
+ * Sequence 1 keeps the original run-<agent>.json name so sessions written
+ * before this change stay readable and re-dispatchable; later sequences are
+ * run-<agent>.<sequence>.json. Agent names match divisor-[a-z0-9-], so the
+ * dot cannot be part of an agent name and the two forms never collide.
+ */
+function runFileName(agent: string, sequence: number): string {
+  return sequence === 1 ? `run-${agent}.json` : `run-${agent}.${sequence}.json`
+}
+
 const SEVERITY_RANK: Record<string, number> = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 }
 
 const RunCountsSchema = z
@@ -1255,6 +1294,12 @@ export interface DispatchPlan {
   readonly limits: Limits
   readonly entries: readonly PlanEntry[]
   readonly omissions: readonly PlanOmission[]
+  /**
+   * Skip-entry counts keyed by reason_code, keys sorted for
+   * byte-stability. The summary keeps disabled and other skips
+   * observable (specs/038 FR-015) in normal and full mode alike.
+   */
+  readonly skip_counts: Readonly<Record<string, number>>
   readonly limit_state: LimitState | null
   readonly advisories: readonly PlanAdvisory[]
   readonly errors: readonly string[]
@@ -1592,6 +1637,57 @@ function sourceFor(matrix: ReviewMatrix, mode: MatrixMode, agent: string): Sourc
   return "host"
 }
 
+/**
+ * Membership predicate (design D1, RD-FR-067): the review matrix is the
+ * source of truth for reviewer scheduling — an agent is listed for a mode
+ * when it appears in `advisor[mode]` or has a `runs[mode]` entry. Fails
+ * closed: absent, null, empty, or wrong-type `advisor`/`runs` containers
+ * and mode entries evaluate as not listed instead of throwing, defending
+ * the planner when schema validation is bypassed; validation remains the
+ * primary rejection path. Mode-specific by design: removal from
+ * `advisor[code]` leaves `spec`/`triage`/`feedback` untouched.
+ *
+ * @param matrix Parsed review matrix; possibly malformed when validation was bypassed.
+ * @param mode Matrix mode being dispatched.
+ * @param agent Reviewer agent name.
+ * @returns true when the matrix lists the agent for the mode, false otherwise.
+ */
+export function isListedInMatrix(matrix: ReviewMatrix, mode: MatrixMode, agent: string): boolean {
+  // Widened to unknown on purpose: when schema validation is bypassed the
+  // runtime shape is untrusted, so guards (not the declared schema type)
+  // decide. Optional chaining absorbs null and non-object `advisor`/`runs`
+  // containers; the type checks reject wrong-type mode entries
+  // (`advisor[mode]` not an array, `runs[mode]` not an object).
+  const advisorList: unknown = matrix.advisor?.[mode]
+  if (Array.isArray(advisorList) && advisorList.includes(agent)) {
+    return true
+  }
+  const modeRuns: unknown = matrix.runs?.[mode]
+  if (modeRuns === null || typeof modeRuns !== "object" || Array.isArray(modeRuns)) {
+    return false
+  }
+  return (modeRuns as Record<string, unknown>)[agent] !== undefined
+}
+
+/** All schedulable matrix modes; advisor and runs maps are schema-closed to these. */
+const MATRIX_MODES: readonly MatrixMode[] = ["code", "spec", "triage", "feedback"]
+
+/**
+ * Cross-mode membership (design D4, RD-FR-069): true when the matrix lists
+ * the agent for at least one mode. The stale-entry advisory fires only for
+ * manifest entries the matrix still expects — an agent listed nowhere is
+ * intentionally disabled by matrix policy, not stale, so it draws no
+ * advisory. Delegates to isListedInMatrix per mode to inherit its
+ * fail-closed semantics against bypassed or malformed containers.
+ *
+ * @param matrix Parsed review matrix; possibly malformed when validation was bypassed.
+ * @param agent Reviewer agent name.
+ * @returns true when the agent is listed for any matrix mode, false otherwise.
+ */
+function isListedInAnyMatrixMode(matrix: ReviewMatrix, agent: string): boolean {
+  return MATRIX_MODES.some((mode) => isListedInMatrix(matrix, mode, agent))
+}
+
 function relevance(
   reviewer: Reviewer,
   profile: ChangeProfile,
@@ -1609,9 +1705,10 @@ function relevance(
   if (full) {
     return { include: true, code: "full-panel", reason: "full panel includes each review-capable persona" }
   }
-  if (reviewer.agent === "divisor-adversary" || reviewer.agent === "divisor-guard") {
-    return { include: true, code: "always-required", reason: "required baseline reviewer" }
-  }
+  // Design D3 (RD-FR-067): baseline reviewers (divisor-adversary,
+  // divisor-guard) carry no hard-coded inclusion exemption — they flow to
+  // the scope-match check below with their canonical scopes, gated by
+  // matrix membership in Pass 1.
   if (reviewer.agent === "divisor-curator") {
     return profile.categories.includes("documentation") || profile.user_facing
       ? { include: true, code: "curator-relevant", reason: "documentation or user-facing change" }
@@ -1783,7 +1880,7 @@ function addAugmentation(
       ...resolved,
       profileName: tier,
       reasonCode: "risk-augmentation",
-      reason: `opt-in risk augmentation selected adjacent ${tier} profile`,
+      reason: `risk augmentation selected adjacent ${tier} profile`,
       validationErrors: [],
     },
   ]
@@ -1843,11 +1940,12 @@ function failedPlan(
     mode: input.mode,
     matrix_mode: matrixMode(input.mode),
     full: input.full,
-    augmentation_requested: input.augment,
+    augmentation_requested: input.augment ?? false,
     change_profile: profile,
     limits: { ...DEFAULT_LIMITS },
     entries: [],
     omissions: [],
+    skip_counts: {},
     limit_state: null,
     advisories: [],
     errors: [...errors].sort(),
@@ -2016,13 +2114,27 @@ async function loadPolicies(dependencies: PlannerDependencies): Promise<{
   }
 }
 
-/** Priority bucket for tier-cap agent selection. Lower index = higher priority. */
-const TIER_CAP_PRIORITY: readonly string[] = ["always-required", "scope-match", "curator-relevant"]
+/**
+ * Baseline reviewer set (design D3, RD-FR-067; modified tier-agent-cap
+ * FR-001): the agents the tier-cap floor and top priority bucket key off.
+ * Set membership — not a reason code — decides both, because the
+ * baselines enter the included set through the normal scope-match path.
+ */
+const BASELINE_REVIEWERS: ReadonlySet<string> = new Set(["divisor-adversary", "divisor-guard"])
+
+/**
+ * Priority buckets for tier-cap agent selection. Lower index = higher
+ * priority. The "baseline" bucket is populated by BASELINE_REVIEWERS
+ * membership, not reason code, so a matrix-scheduled baseline reviewer
+ * is retained ahead of alphabetical scope-matches.
+ */
+const TIER_CAP_PRIORITY: readonly string[] = ["baseline", "scope-match", "curator-relevant"]
 
 /**
  * Applies a tier-based agent count cap to the set of included agents.
  * Agents beyond the cap receive skip entries with reason_code "tier-cap".
- * Priority order: always-required > scope-match (alphabetical) > curator-relevant.
+ * Priority order: baseline (matrix-scheduled baseline reviewers,
+ * alphabetical) > scope-match (alphabetical) > curator-relevant.
  * Returns the set of agents to keep and the skip entries for excluded agents.
  */
 function applyTierCap(
@@ -2030,10 +2142,16 @@ function applyTierCap(
   tier: Tier,
   cap: number,
 ): { readonly keep: ReadonlySet<string>; readonly skipped: readonly PlanEntry[] } {
-  // Floor enforcement: clamp cap to max(cap, always_required_count)
-  // so that always-required agents are never dropped by the tier cap.
-  const alwaysRequiredCount = [...includedAgents.values()].filter((code) => code === "always-required").length
-  const effectiveCap = Math.max(cap, alwaysRequiredCount)
+  // Floor enforcement (design D3, modified tier-agent-cap FR-001): clamp
+  // cap to max(cap, baseline_scheduled_count) so matrix-scheduled baseline
+  // reviewers are never dropped by the tier cap. baseline_scheduled_count
+  // is the number of baseline-set agents in the included set — they passed
+  // the membership gate and relevance() for the dispatched mode — and is
+  // zero whenever no baseline made it in: the operator removed them from
+  // the matrix for the mode, or the change's categories scope-missed
+  // their canonical scopes.
+  const baselineScheduledCount = [...includedAgents.keys()].filter((agent) => BASELINE_REVIEWERS.has(agent)).length
+  const effectiveCap = Math.max(cap, baselineScheduledCount)
 
   if (includedAgents.size <= effectiveCap) {
     return { keep: new Set(includedAgents.keys()), skipped: [] }
@@ -2047,7 +2165,14 @@ function applyTierCap(
   buckets.set("other", [])
 
   for (const [agent, reasonCode] of includedAgents) {
-    const bucket = TIER_CAP_PRIORITY.includes(reasonCode) ? reasonCode : "other"
+    // Baseline bucket keys off baseline-set membership, not reason code:
+    // baselines enter through the normal scope-match path, so their
+    // reason code carries no baseline signal.
+    const bucket = BASELINE_REVIEWERS.has(agent)
+      ? "baseline"
+      : TIER_CAP_PRIORITY.includes(reasonCode)
+        ? reasonCode
+        : "other"
     buckets.get(bucket)!.push(agent)
   }
 
@@ -2100,6 +2225,15 @@ function buildPlan(
 ): DispatchPlan {
   const mode = matrixMode(input.mode)
   const limits = limitsFor(matrix)
+  // specs/038: disabled-set normalization is owned by the shared twin
+  // (lib/review-matrix-disabled.ts, normalizeDisabledSpec); the planner
+  // only queries the normalized set. The schema already validated the
+  // shape, and the empty shapes (absent key, empty list, empty per-mode
+  // map) normalize to the empty set that suppresses nothing (FR-021
+  // intent, data-model "Disabled Entry").
+  const disabled = normalizeDisabledSpec(matrix.disabled)
+  // Risk augmentation follows the matrix unless suppressed with augment: false (#1561).
+  const augment = input.augment ?? matrix.risk_augmentation?.enabled === true
   const byAgent = new Map(manifest.reviewers.map((reviewer) => [reviewer.agent, reviewer]))
   const entries: PlanEntry[] = []
   const omissions: PlanOmission[] = []
@@ -2113,6 +2247,54 @@ function buildPlan(
   // Pass 1: Evaluate relevance for all agents.
   const relevanceIncluded = new Map<string, string>() // agent → reason_code
   for (const agent of [...input.discovered_agents].sort()) {
+    // Disabled gate (specs/038 FR-003/FR-004): the matrix `disabled` key
+    // suppresses an (agent, mode) pair ahead of every other scheduling
+    // decision — membership, relevance, tier caps, advisor/always profile
+    // resolution, full-mode enumeration, and explicit `runs` overrides —
+    // so neither full mode nor an explicit run can re-enable a disabled
+    // reviewer, and the disabled reason wins over not-in-matrix when
+    // both apply. The skip stays visible in the plan output and is
+    // counted by the skip_counts summary (FR-015).
+    if (disabled.isDisabledForMode(agent, mode)) {
+      entries.push({
+        agent,
+        decision: "skip",
+        reason_code: "disabled",
+        reason: `${agent} is disabled for ${mode} in the review matrix`,
+        source: "host",
+        sequence: 1,
+        read_only: true,
+        tier: null,
+        model: null,
+        variant: null,
+        validation_errors: [],
+      })
+      continue
+    }
+    // Membership gate (design D2, RD-FR-067/068): the review matrix is the
+    // source of truth for scheduling — an agent the matrix does not list
+    // for the dispatched mode never reaches the manifest lookup or
+    // relevance(), in normal and full mode alike (full enumerates within
+    // the matrix-defined set). Extra divisor-* agents absent from the
+    // matrix skip here instead of failing the plan on the
+    // missing-manifest-entry path below; the tier-cap skip idiom supplies
+    // the entry shape.
+    if (!isListedInMatrix(matrix, mode, agent)) {
+      entries.push({
+        agent,
+        decision: "skip",
+        reason_code: "not-in-matrix",
+        reason: `${agent} is not listed for ${mode} in the review matrix`,
+        source: "host",
+        sequence: 1,
+        read_only: true,
+        tier: null,
+        model: null,
+        variant: null,
+        validation_errors: [],
+      })
+      continue
+    }
     const reviewer = byAgent.get(agent)
     if (reviewer === undefined) {
       errors.push(
@@ -2157,7 +2339,7 @@ function buildPlan(
   for (const agent of [...capResult.keep].sort()) {
     includedAgents.add(agent)
     const initialRuns = input.full ? fullPanelRuns(matrix) : baseRuns(matrix, mode, agent)
-    const augmented = addAugmentation(matrix, agent, profile, input.augment, input.full, initialRuns)
+    const augmented = addAugmentation(matrix, agent, profile, augment, input.full, initialRuns)
     const deduplicated = deduplicateRuns(agent, augmented)
     omissions.push(...deduplicated.omissions)
     if (agent === "divisor-curator" && deduplicated.runs.length > 1) {
@@ -2230,13 +2412,21 @@ function buildPlan(
   const advisories: PlanAdvisory[] = []
   const discoveredAgents = new Set(input.discovered_agents)
   for (const manifestReviewer of manifest.reviewers) {
-    if (!discoveredAgents.has(manifestReviewer.agent)) {
+    // D4 (RD-FR-069): only a matrix-listed reviewer missing from discovery is
+    // stale — an agent the matrix lists nowhere is intentionally disabled, so
+    // no advisory fires for it. The remediation targets the agent file or the
+    // matrix entries, never the manifest entry (manifest = registry,
+    // matrix = scheduling policy).
+    if (
+      !discoveredAgents.has(manifestReviewer.agent) &&
+      isListedInAnyMatrixMode(matrix, manifestReviewer.agent)
+    ) {
       advisories.push({
         severity: "LOW",
         description:
           `manifest reviewer ${manifestReviewer.agent} was not among the discovered agents ` +
-          `(stale ${MANIFEST_PATH} entry); it will not be scheduled. ` +
-          `Remove the entry or restore its agent file.`,
+          `and is listed in the review matrix for at least one mode; it will not be scheduled. ` +
+          `Restore its agent file or remove its matrix entries.`,
       })
     }
   }
@@ -2271,6 +2461,20 @@ function buildPlan(
     })
   }
 
+  // FR-015: the dispatch summary counts every skip entry by reason_code,
+  // so disabled and other suppression reasons stay observable in normal
+  // and full mode alike; sorted keys keep the plan byte-stable.
+  const skipCounts: Record<string, number> = {}
+  for (const entry of entries) {
+    if (entry.decision === "skip") {
+      skipCounts[entry.reason_code] = (skipCounts[entry.reason_code] ?? 0) + 1
+    }
+  }
+  const sortedSkipCounts: Record<string, number> = {}
+  for (const reasonCode of Object.keys(skipCounts).sort()) {
+    sortedSkipCounts[reasonCode] = skipCounts[reasonCode]
+  }
+
   const orderedErrors = [...new Set(errors)].sort()
   const status = orderedErrors.length === 0 ? "ready" : "inconclusive"
   return {
@@ -2280,11 +2484,12 @@ function buildPlan(
     mode: input.mode,
     matrix_mode: mode,
     full: input.full,
-    augmentation_requested: input.augment,
+    augmentation_requested: augment,
     change_profile: profile,
     limits,
     entries,
     omissions,
+    skip_counts: sortedSkipCounts,
     limit_state: limitState,
     advisories,
     errors: orderedErrors,
@@ -3371,7 +3576,7 @@ export function createPlanReviewDispatchTool(
       mode: PlanInputSchema.shape.mode,
       discovered_agents: PlanInputSchema.shape.discovered_agents,
       full: z.boolean().optional().default(false),
-      augment: z.boolean().optional().default(false),
+      augment: z.boolean().optional(),
       changed_files: PlanInputSchema.shape.changed_files,
       issue: PlanInputSchema.shape.issue,
     },
@@ -4084,8 +4289,10 @@ export async function executeDispatchRun(
   const dir = dispatchSessionDir(options.correlationId)
   // Write-temp-then-rename keeps the active run file whole: a mid-write
   // failure can never truncate it, and the .tmp suffix keeps the file
-  // invisible to the run-*.json discovery glob (PR #776, issue #751).
-  const activePath = join(dir, `run-${options.agent}.json`)
+  // invisible to the run-*.json discovery glob (PR #776, issue #751). The
+  // name is per plan entry (runFileName), so two entries for one agent
+  // never share a file.
+  const activePath = join(dir, runFileName(options.agent, options.sequence))
   const tempPath = `${activePath}.${runId}.tmp`
   try {
     await mkdir(dir, { recursive: true })
@@ -8253,7 +8460,7 @@ function createDispatchStatusTool(): ReturnType<typeof tool> {
 
       for (const result of readResults) {
         if (result.run === null) {
-          runSummaries.push({ agent: result.file.replace(/^run-|\.json$/g, ""), status: "unreadable", findings: 0, proposals: 0, usage: null, timeout_effective_ms: null })
+          runSummaries.push({ agent: agentFromRunFileName(result.file), status: "unreadable", findings: 0, proposals: 0, usage: null, timeout_effective_ms: null })
           continue
         }
         runSummaries.push({
@@ -8688,9 +8895,12 @@ interface DiscardOrphanedSubmissionsSummary {
   readonly refused_runs: number
 }
 
-/** Derive the agent name a run file was written for (run-<agent>.json). */
+/**
+ * Derive the agent name a run file was written for: run-<agent>.json or
+ * run-<agent>.<sequence>.json (runFileName).
+ */
 function agentFromRunFileName(fileName: string): string {
-  return fileName.replace(/^run-|\.json$/g, "")
+  return fileName.replace(/^run-/, "").replace(/(\.\d+)?\.json$/, "")
 }
 
 // ── shared recovery-tool scaffolding ──────────────────────────
@@ -9262,30 +9472,32 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
       // derive-per-run-timeout): a killed recovery invocation can archive a
       // prior run file to superseded/ and die before persisting its
       // replacement, leaving the plan entry with no active run file — a
-      // stranded archive. Restore the most recent such archive per agent
-      // (mtime) BEFORE loading the session's run files, so the restored run
-      // joins target resolution — addressable as a re-run target according
-      // to its status — and the session stays consolidatable. Archives whose
-      // agent has an active run file are never touched: that active file is
-      // a later replacement and the archive behind it is its retained audit
-      // trail. Best-effort — a missing or unreadable superseded/ directory
-      // restores nothing.
+      // stranded archive. Restore the most recent such archive per plan
+      // entry (mtime) BEFORE loading the session's run files, so the
+      // restored run joins target resolution — addressable as a re-run
+      // target according to its status — and the session stays
+      // consolidatable. Archives whose plan entry has an active run file are
+      // never touched: that active file is a later replacement and the
+      // archive behind it is its retained audit trail. Best-effort — a
+      // missing or unreadable superseded/ directory restores nothing.
       try {
         const archivedNames = await readdir(supersededDir)
         const activeNames = new Set(
           (await readdir(dir)).filter((name) => name.startsWith("run-") && name.endsWith(".json")),
         )
-        // Archives are named run-<agent>-<run_id>.json with a 36-char UUID
+        // Archives are named <active run-file stem>-<run_id>.json — run-<agent>
+        // or run-<agent>.<sequence> (runFileName) — with a 36-char UUID
         // run_id; names without that tail are foreign files, left untouched.
-        const archivesByAgent = new Map<string, { name: string; mtimeMs: number }[]>()
+        // The captured stem names the plan entry's active run file.
+        const archivesByEntry = new Map<string, { name: string; mtimeMs: number }[]>()
         for (const name of archivedNames) {
           const match =
-            /^run-(.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name)
+            /^(run-.+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/.exec(name)
           if (match === null) {
             continue
           }
-          const agent = match[1]
-          if (activeNames.has(`run-${agent}.json`)) {
+          const activeName = `${match[1]}.json`
+          if (activeNames.has(activeName)) {
             continue
           }
           // Best-effort per archive: a stat failure (file removed
@@ -9297,15 +9509,16 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
           } catch {
             continue
           }
-          const group = archivesByAgent.get(agent) ?? []
+          const group = archivesByEntry.get(activeName) ?? []
           group.push({ name, mtimeMs })
-          archivesByAgent.set(agent, group)
+          archivesByEntry.set(activeName, group)
         }
-        for (const [agent, group] of archivesByAgent) {
+        for (const [activeName, group] of archivesByEntry) {
+          const agent = agentFromRunFileName(activeName)
           const mostRecent = group.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a))
           const restore = await restorePriorRunFile(
             join(supersededDir, mostRecent.name),
-            join(dir, `run-${agent}.json`),
+            join(dir, activeName),
           )
           if (restore.restored) {
             restoredAgents.push(agent)
@@ -9318,7 +9531,7 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
             // archive itself is preserved in superseded/ and the operator
             // must intervene.
             redispatchWarnings.push(
-              `stranded-archive restore failed for ${agent}: ${errorText(restore.error)}; the prior run remains archived at superseded/${mostRecent.name} and the agent has no active run file (operator intervention required)`,
+              `stranded-archive restore failed for ${agent}: ${errorText(restore.error)}; the prior run remains archived at superseded/${mostRecent.name} and its plan entry has no active run file ${activeName} (operator intervention required)`,
             )
           }
         }
@@ -9504,10 +9717,12 @@ function createRedispatchFailedRunsTool(deps: DispatchAgentRunDependencies): Ret
         // writes the replacement itself, so this is the only ordering that
         // preserves the prior record; the archived name carries the prior
         // run_id so repeated redispatches never overwrite an earlier archive
-        // entry (DR-FR-003). A failed move skips execution for this run —
-        // running anyway would let the replacement overwrite the prior
-        // record with no archive copy.
-        const supersededName = `run-${run.agent}-${run.run_id}.json`
+        // entry (DR-FR-003). The archived name keeps the active file's stem
+        // (run-<agent> or run-<agent>.<sequence>), so stranded-archive
+        // restoration returns it to the plan entry it belongs to. A failed
+        // move skips execution for this run — running anyway would let the
+        // replacement overwrite the prior record with no archive copy.
+        const supersededName = `${file.replace(/\.json$/, "")}-${run.run_id}.json`
         try {
           await mkdir(supersededDir, { recursive: true })
           await rename(join(dir, file), join(supersededDir, supersededName))

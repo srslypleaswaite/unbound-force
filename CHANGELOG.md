@@ -6,6 +6,15 @@ Each entry follows the format: `- <change-name>: <summary>`.
 ## Unreleased
 
 ### Added
+- storm-replay-test: `.opencode/test/delegation-budget-storm-replay.test.ts`
+  replays three recorded delegated-child timelines (trimmed JSON
+  under `.opencode/test/fixtures/storm-replay/`) through the real
+  compaction-storm detector at every 30 s sampling phase and pins
+  how many phases reach the storm threshold: a 4-compaction storm
+  21/30 at threshold 3, a 2-compaction child 0/30, and an
+  8-compaction control 30/30 at 3 and 0/30 at 10. Test-only;
+  removes the sampling luck behind live storm runs (#1576,
+  eval-infra#138).
 - review-council-evals blocking regressions: the council eval
   baseline comparison now also flags a planted defect the council
   still finds but no longer rates CRITICAL or HIGH (measure
@@ -1318,11 +1327,46 @@ Each entry follows the format: `- <change-name>: <summary>`.
   (Spec: openspec/changes/remove-mutimind-mxf-orchestration/, Fixes: #565, Fixes: #566)
 
 ### Changed
+- uf-init-update-divisor-personas: shipped Divisor personas
+  (`.opencode/agents/divisor-*.md`) are tool-owned: `uf init`
+  rewrites an outdated persona and reports it under "updated"
+  instead of hiding the staleness behind "skipped"; a current
+  persona stays "skipped" and a repo's own agent files are
+  never touched. The stale-model-pin advisory (`uf init` and
+  `uf doctor`) no longer warns for shipped personas -- they
+  refresh automatically -- and keeps covering user-owned
+  agents. (Spec:
+  openspec/changes/uf-init-update-divisor-personas/,
+  Fixes: #1617)
+- review-matrix-source-of-truth: the review matrix
+  (`.uf/review-matrix.yaml`) is now the source of truth for
+  which Divisor reviewers run per mode: a reviewer is
+  scheduled only when the matrix lists it for that mode
+  (`advisor[mode]` or `runs[mode]`), checked before
+  `relevance()` so the gate applies in `--full` mode and to
+  the baseline reviewers. Removing a reviewer from the
+  matrix stops it in that mode while its persona file and
+  manifest entry stay installed; `uf init` keeps installing
+  every shipped persona regardless of the matrix. Extra
+  `divisor-*` agents the matrix does not list are skipped
+  as `not-in-matrix` without failing the plan. The tier-cap
+  floor now counts matrix-scheduled baseline reviewers
+  (`baseline_scheduled_count`) instead of `always-required`
+  reason codes (modified `tier-agent-cap` FR-001). The
+  stale-entry advisory no longer suggests removing manifest
+  entries and stays silent for matrix-disabled reviewers.
+  The scaffolded template documents that membership decides
+  which reviewers run and that an `always` entry is inert
+  for a mode the agent is not listed in, and the
+  dispatch-advisor skill's contract statements match the
+  gate. (Spec:
+  openspec/changes/review-matrix-source-of-truth/,
+  Fixes: #1616)
 - ci-pr-scope-via-ship: the `changes` jobs in `ci_local.yml` and
   `ci_checks.yml` now call jflowers/ship's reusable
   `pr-scope.yml` (pinned by SHA) instead of
   `scripts/detect-learnings-only.sh`, which is removed with its
-  test. Besides Dewey learnings PRs it also skips gh-hud toolkit
+  test. Besides Dewey learnings PRs it also skips toolkit
   rollouts (`jflowers`, `chore/toolkit-*`, every file under
   `.opencode/`). `ci_crapload.yml` gains its own `scope` job and
   gates CRAP load analysis and its PR comment on it; security and
@@ -1811,8 +1855,137 @@ Each entry follows the format: `- <change-name>: <summary>`.
   per Constitution III. Three-tier exit codes (0/1/2).
   Follows the `internal/doctor/` package pattern.
   (Spec: openspec/changes/uf-gate/, Closes: #514)
+- merge-shipped-reviewers-into-matrix: plain `uf init` now merges
+  missing shipped reviewers into `.uf/review-matrix.yaml` instead of
+  leaving the user-owned file untouched. On the first init after
+  this ships, a missing shipped reviewer is treated as a candidate
+  to add rather than a deliberate removal, so removing a reviewer
+  from `advisor` no longer keeps it out — the next init re-adds it.
+  A reviewer intentionally excluded must be listed under the new
+  `disabled` key instead: flat (`disabled: [divisor-curator]`) for
+  all modes, or per-mode (`disabled: { code: [divisor-curator] }`).
+  A disabled reviewer never dispatches — normal or `--full`, even
+  over an explicit `runs` entry — and the plan reports the skip as
+  `reason: disabled`. The superseding-pair exception applies:
+  `divisor-testing` is not re-added to modes whose advisor lists
+  `divisor-gaze-testing`. `uf doctor` flags shipped reviewers that
+  are neither listed in a mode's advisor nor disabled for it, and
+  warns when a security-class reviewer is disabled. The scaffolded
+  template ships a commented `disabled` block showing both shapes.
+  (Spec: specs/038-merge-shipped-reviewers-into-matrix/spec.md)
 
 ### Fixed
+- discharged-advisory-resume: a resumed `/uf.unleash` no longer
+  sends a run back to spec review, or re-asks the human, about an
+  APPROVE WITH ADVISORIES result the human already accepted.
+  `uf_unleash_detect_resume` and `relay_spec_review_gate` treat the
+  escalation as discharged when the state's `human_decision_ref`
+  names a recorded decision made at or after the latest iteration,
+  whose question cites no other iteration's correlation id; it then
+  counts as a plain APPROVE. No covering decision, REQUEST CHANGES
+  and plain APPROVE behave as before (#1578).
+- storm-progress-between-samples: the compaction-storm detector no
+  longer aborts delegated children that work between compactions
+  (#1576). Each probe reads every message since its previous
+  sample (windows of 1, 4, 16, 64, widened only when the latest
+  message changed), counts each compaction once however many
+  marker messages it spans (the continuation prompt closes it),
+  and counts any completed non-read tool part in those messages
+  as progress. A child that compacts with only reads or failed
+  calls in between still climbs one per compaction, and
+  `storm_threshold` keeps its meaning. The storm replay test now
+  pins 0/30 aborting phases at threshold 3 for all three recorded
+  children, plus two synthetic storms that abort in 30/30.
+- fix-finale-timeout: `/uf.run-pipeline-plan` now gives the
+  `/uf.finale` delegation a 25-minute wall clock
+  (`timeout: 1500000`, was 10 minutes), enough for finale's
+  15-minute `uf_finale_ci_poll` watch plus the steps around it.
+  Unattended finales no longer time out inside the CI watch
+  after the PR exists, leaving the orchestrator to poll CI
+  itself on the feature branch. `/uf.finale` step 7 now handles
+  `CI_POLL_TIMEOUT` by reporting the pending checks and
+  returning to `main` (step 9 gains a pending-checks summary),
+  and stops on the other CI poll failure codes as unknown
+  state. The template's attended-run statements now say so,
+  and its outcome covers unattended runs, where question gates
+  are answered automatically. `CI_POLL_DEFAULT_TIMEOUT_MINUTES`
+  names the poll default; the uf-finale and delegation-budget
+  suites pin it and `IDLE_DEFERRAL_CAP_MS`, and
+  `finale-delegation-budget.test.ts` checks the template's wall
+  clock and idle window against them. Instruction size:
+  `uf.finale.md` +15 lines (~+150 tokens),
+  `uf.run-pipeline-plan.md` +8 lines (~+105 tokens).
+  (Fixes #1577)
+- review-dispatch run file per plan entry: a plan that includes
+  one agent twice (risk augmentation adds `divisor-architect` at
+  sequence 2 beside its sequence-1 advisor run) no longer fails
+  closed as INCONCLUSIVE with "included plan entry
+  divisor-architect/1 has no run". Run files were keyed by agent,
+  so the two concurrent runs wrote one `run-<agent>.json` and the
+  second overwrote the first. Sequence 1 keeps `run-<agent>.json`;
+  later sequences write `run-<agent>.<sequence>.json`.
+  `redispatch_failed_runs` archives a run under its own file's
+  name (`superseded/run-<agent>.<sequence>-<run_id>.json`), so
+  stranded-archive restore returns it to its plan entry.
+  (Refs: #1603)
+- fix-finale-fork-detection: `uf_finale_pr_context` now detects
+  fork checkouts via the origin push remote, resolving
+  `git remote get-url --push origin` to an `owner/name` slug and
+  asking `gh repo view <owner/name> --json isFork,parent`, so
+  `isFork`/`forkParent` are correct when an `upstream` remote
+  exists instead of gh's upstream-preferring default
+  resolution, which answered about the parent repo and reported
+  `isFork: false`. `/uf.finale`'s fork confirmation gate and
+  fork PR targeting now engage on fork checkouts; unresolvable
+  slugs (no `origin` remote, non-GitHub URL) keep the
+  no-argument fallback and fail-soft behavior.
+  (Spec: openspec/changes/fix-finale-fork-detection/, Refs: #1583)
+- review-council-evals U1 expected severity: the `uncovered-seeded`
+  key now expects U1 at MEDIUM, not HIGH. Its commits differ only
+  if the ref moves during one run, and reviewers rate it LOW or
+  MEDIUM on that likelihood even when they set aside the design
+  note's cost remark (eval run 50101416098). With U1 and U2 both
+  MEDIUM, the scenario's blocking recall reads n/a.
+  (Spec: specs/037-review-council-evals/spec.md)
+- review-threads GraphQL query: the reviewThreads lookup that
+  maps comment IDs to their threads selected an `author` field
+  PullRequestReviewThread does not expose, so every call failed
+  with `Field 'author' doesn't exist on type
+  'PullRequestReviewThread'`, the thread-state fetch failed
+  closed, and a `/uf.review-pr` re-review never resolved the
+  threads of findings it accepted (the global unresolved count
+  reported as `unknown`). The query now selects `author { login }`
+  inside the comments connection and the parser takes the thread
+  owner from the first comment's author, preserving the
+  ownership-bounded consent check (authenticated user equals both
+  the thread owner and the prior review author). The with-author
+  and count-only query selection sets are pinned by unit tests,
+  because stubbed GraphQL responses cannot catch a schema-invalid
+  query. (Closes: #1575)
+- review-council-evals blocking recall: the council report's
+  "Blocking recall" column now counts CRITICAL or HIGH hits only
+  among defects the key expects at CRITICAL or HIGH; the old
+  measure, which also counted MEDIUM-expected defects, stays as
+  "Blocking, all defects". The eval driver pin moves to `48facfe9`
+  (eval-infra#126; rollback `cbff6988`).
+  (Spec: specs/037-review-council-evals/spec.md)
+- review-council-evals U1 and U2 keys: the `uncovered-seeded`
+  answer key now needs U1's ref resolution, per-artifact loop and
+  commit drift together, and U2's discarded Glob error rather than
+  any Glob mention. The old patterns credited a HIGH finding on
+  StampArtifacts' untested error paths to both, and `race` matched
+  "traceable". Re-scored, the first weekly run finds U1 3/3 but
+  never at HIGH (blocking 0/3, was 1/3) and U2 2/3 (was 3/3).
+  (Spec: specs/037-review-council-evals/spec.md)
+- review-council-evals S5 replant: the `recall-seeded` weakened-test
+  seed now makes `TestLookup_SHA256Repository` accept any non-empty
+  object name. The old seed only dropped a length check that
+  `got == head` already implied, in a test file that is new in the
+  diff, so it planted nothing a reviewer could find (0 of 8 runs).
+  Weekly baselines from before the replant score S5 at 0, so an S5
+  regression can be flagged only once they leave the three-run
+  window.
+  (Spec: specs/037-review-council-evals/spec.md)
 - fix-init-gitignore-gaps: re-running `uf init` now repairs the two
   gitignore gaps that left uf-scaffolded repos with uncommitted
   runtime files. First, opencode's plugin activation writes
@@ -1835,8 +2008,8 @@ Each entry follows the format: `- <change-name>: <summary>`.
   runtime paths uf's own tools write between init runs --
   `.uf/gateway.pid`, `.uf/replicator/replicator.log` and
   `.opencode/undefined/` (opencode run logs under an unresolved
-  path) -- which previously dirtied agent checkouts (gh-hud refuses
-  to dispatch into a dirty checkout); existing repos pick the three
+  path) -- which previously dirtied agent checkouts (the agent
+  dispatcher refuses to dispatch into a dirty checkout); existing repos pick the three
   lines up through the existing in-place managed-region upgrade,
   which reports `upgraded` on the next init run. `uf doctor` gains
   the matching advisory in the existing "Scaffolded Files" group:

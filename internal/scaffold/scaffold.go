@@ -340,6 +340,18 @@ func Run(opts Options) (*Result, error) {
 			return nil
 		}
 
+		// The deployed review matrix is the user-owned analog of the
+		// plugin-manifest merge near the top of this loop: instead of
+		// skipping outright, a plain init merges missing shipped
+		// reviewers into the user's bytes (specs/038 FR-005, task
+		// T011). Reaching this point means the file exists, --force did
+		// not ask for an explicit replace, and the file is user-owned —
+		// exactly the merge's precondition set. isToolOwned stays false
+		// for the matrix, so the branch above never claims it.
+		if relPath == reviewMatrixAsset {
+			return applyReviewMatrixMerge(outPath, outRel, existing, result)
+		}
+
 		// User-owned -- skip
 		result.Skipped = append(result.Skipped, outRel)
 		return nil
@@ -714,9 +726,12 @@ func warnStaleCommandRefs(w io.Writer, targetDir string) {
 // isToolOwned returns true if the file is maintained by the
 // unbound tool and should be overwritten when content differs.
 // Tool-owned files: all OpenCode commands, OpenSpec schema
-// files, and canonical convention packs (but NOT custom packs).
-// Agent files (including Divisor personas) are user-owned and
-// fall through to the default return false.
+// files, shipped Divisor personas, and canonical convention
+// packs (but NOT custom packs). Agent files split into two
+// ownership classes: shipped Divisor personas
+// (opencode/agents/divisor-*) are tool-owned; every other
+// agent file is user-owned and falls through to the default
+// return false.
 func isToolOwned(relPath string) bool {
 	if strings.HasPrefix(relPath, "openspec/schemas/") {
 		return true
@@ -729,6 +744,15 @@ func isToolOwned(relPath string) bool {
 	}
 	// Skill files are tool-owned (maintained by unbound init).
 	if strings.HasPrefix(relPath, "opencode/skills/") {
+		return true
+	}
+	// Shipped Divisor personas are tool-owned (SC-FR-020): the
+	// prefix match covers the nine shipped personas and any
+	// future persona under the same prefix. The scaffold walk
+	// calls this predicate only with embedded asset paths, so a
+	// repo's own agent files never reach this branch; other
+	// agent files remain user-owned.
+	if strings.HasPrefix(relPath, "opencode/agents/divisor-") {
 		return true
 	}
 	if relPath == pluginManifestAsset {
@@ -751,6 +775,7 @@ func isToolOwned(relPath string) bool {
 		relPath == "opencode/lib/review-dispatch-lesson-proposal.ts" ||
 		relPath == "opencode/lib/review-diff.ts" ||
 		relPath == "opencode/lib/review-diff-manifest.ts" ||
+		relPath == "opencode/lib/review-matrix-disabled.ts" ||
 		relPath == "opencode/lib/reviewer-manifest.ts" ||
 		relPath == "opencode/lib/review-threads.ts" ||
 		relPath == "opencode/lib/run-timeout.ts" ||
@@ -775,8 +800,11 @@ func isToolOwned(relPath string) bool {
 	if relPath == "uf/model-matrix.yaml" {
 		return false
 	}
-	// The matrix is a project-owned extension point: generated repositories
-	// may customize model selection without --force replacing their policy.
+	// The review matrix is user-owned, so no tool-owned refresh ever
+	// rewrites it: a plain init instead merges missing shipped reviewers
+	// into the user's matrix (subject to `disabled` and the superseding
+	// pairs), and --force replaces the file wholesale as the
+	// explicit-replace path.
 	if relPath == "uf/review-matrix.yaml" {
 		return false
 	}
@@ -852,6 +880,7 @@ func isDivisorAsset(relPath string) bool {
 		relPath == "opencode/lib/review-dispatch-lesson-proposal.ts" ||
 		relPath == "opencode/lib/review-diff.ts" ||
 		relPath == "opencode/lib/review-diff-manifest.ts" ||
+		relPath == "opencode/lib/review-matrix-disabled.ts" ||
 		relPath == "opencode/lib/reviewer-manifest.ts" ||
 		relPath == "opencode/lib/review-threads.ts" ||
 		relPath == "opencode/lib/run-timeout.ts" ||
