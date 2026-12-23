@@ -40,12 +40,19 @@ linked ways:
    `ReadEnvelope` unmarshals without validating against the schema
    even though validation infrastructure exists
    (`internal/schemas/validate.go`) and is exercised in CI. Invalid
-   envelopes flow silently into cross-agent consumers
-   (`internal/metrics/collect_divisor.go`, `collect_mutimind.go`,
-   `collect_gaze.go`). Separately, `internal/gateway/gateway.go`
-   builds a log-file path from `opts.ProjectDir` — a config/CLI
-   input — with no path-traversal validation (`..`, symlink escapes,
-   or outside-tree targets are all accepted).
+   envelopes would flow silently into consumers of the read path.
+   Separately, `internal/gateway/gateway.go` builds a log-file path
+   from `opts.ProjectDir` — a config/CLI input — with no
+   path-traversal validation (`..`, symlink escapes, or outside-tree
+   targets are all accepted).
+
+   Note on cited consumers: issue #561 names
+   `internal/metrics/collect_*.go` and a `metrics/security.go`
+   `ValidateProjectPath` reference implementation. **Neither exists
+   in the current tree** (verified 2026-12-23; also flagged in the
+   #561 triage notes already posted as a comment on that issue).
+   Read-envelope call sites must therefore be enumerated fresh at
+   implementation time — none exist in-repo today.
 
 The three issues are interdependent: **#561 cannot enable validation
 until #557 is resolved** — enforcing the current schema would reject
@@ -57,7 +64,8 @@ every envelope written by the primary write path.
 
 - Version provenance for the envelope `version` field (#556).
 - Schema/writer contract reconciliation for `context` (#557), as the
-  prerequisite for read-side validation (#561).
+  prerequisite for read-side validation (#561) — including the
+  schema-generator side (see Design decision 2).
 - Read-side schema validation in `ReadEnvelope` and its callers'
   behavior on invalid artifacts (#561).
 - Path-traversal validation for `ProjectDir` in the gateway (#561).
@@ -83,9 +91,19 @@ every envelope written by the primary write path.
    misleading provenance" worse than omitting it. This matches
    `omitempty` and keeps existing on-disk artifacts valid.
 2. **`schema_version` stays `1.0.0`.** The envelope format itself is
-   unchanged; the schema file is amended in place with the required-
-   array relaxation. Relaxing a `required` array is a backward-
-   compatible schema change (everything valid before remains valid).
+   unchanged; the schema is amended in place with the required-array
+   relaxation. Relaxing a `required` array is a backward-compatible
+   schema change (everything valid before remains valid).
+   **Dual-source requirement:** the envelope schema has two sources of
+   truth, and both MUST relax together — (a) the checked-in
+   `schemas/envelope/v1.0.0.schema.json` consumed at runtime by
+   `internal/schemas/validate.go`, and (b) the schema generated from
+   `internal/schemas/types.go` (`EnvelopeSchema`, production of
+   `TestSchemaRegistry_NoDrift`). The Go struct's `Context` field
+   MUST gain `omitempty` (as `Envelope.Context` already has) and the
+   committed schema MUST be regenerated via `GenerateAll` in the same
+   change, or the NoDrift test fails immediately. This is mandatory,
+   not optional.
 3. **Validation becomes part of the read path** (`ReadEnvelope`),
    not an opt-in — the envelope is the inter-agent contract; an
    unvalidated envelope is an untrusted input (Constitution V).
@@ -95,6 +113,26 @@ every envelope written by the primary write path.
    and additionally the count of skipped files MUST be observable**
    (return or log), so a directory full of corrupt envelopes cannot
    masquerade as an empty result set.
+6. **Version wiring seam is explicitly chosen by the plan, not the
+   spec.** The envelope writer lives in `internal/artifacts`; the
+   build-time version variable lives in `cmd/unbound-force/main.go`
+   (`version = "dev"`). `internal/artifacts` cannot import `main`, so
+   the build-time version MUST reach the writer either via a shared
+   package both import (e.g., `internal/version`) or via a
+   `SetVersion(v string)` hook the binary calls before the first
+   artifact write. Decision deferred to the plan; do not hardcode a
+   cross-package import in either direction that breaks layer rules.
+7. **In-repo blast radius is smaller than the issue implies.**
+   Verified 2026-12-23: no code in this repository currently calls
+   `ReadEnvelope`, `FindArtifacts`, or `WriteArtifact` outside the
+   `internal/artifacts` package and its tests (GAZE and Dewey live in
+   sibling repos and write their own envelopes there). The fix's
+   value is contract correctness and protection of future consumers,
+   not protection of a present in-repo caller set. The plan should
+   enumerate call sites at implementation time rather than assume
+   they exist, and `internal/schemas/types.go` /
+   `internal/schemas/generate_test.go` are the in-repo consumers of
+   the envelope *schema*.
 
 ## User stories
 
@@ -125,9 +163,10 @@ cannot write files outside the intended project directory.
   `schemas/envelope/v1.0.0.schema.json` (CI-enforced roundtrip test,
   both call paths).
 - **SC-002** The emitted `version` equals the producer binary's
-  build-time version (`-ldflags -X …` injection wired in the
-  `uf`/hero build path), or `dev` when unavailable; a test pins a
-  non-default injected value through a real write.
+  build-time version (`-ldflags -X …` injection wired into a shared
+  version package or `SetVersion` hook consumed by the envelope
+  writer), or `dev` when unavailable; a test pins a non-default
+  injected value through a real write.
 - **SC-003** Envelopes without `context` remain valid (schema
   relaxation); envelopes with `context` validate with the same
   schema; CI pins both cases.
@@ -174,7 +213,11 @@ cannot write files outside the intended project directory.
 
 - **FR-005** `schemas/envelope/v1.0.0.schema.json` MUST make
   `context` optional (remove from `required`), keeping `additionalProperties: false`
-  and the existing `context` property shape unchanged.
+  and the existing `context` property shape unchanged; and
+  `internal/schemas/types.go` MUST change `EnvelopeSchema.Context`
+  to `json:"context,omitempty"` with the committed schema
+  regenerated via `GenerateAll` in the same change, so that
+  `TestSchemaRegistry_NoDrift` remains green.
 - **FR-006** The writer MUST continue to emit `context` only when a
   non-nil `ArtifactContext` is provided (no empty-object emission),
   and the schema MUST accept both shapes.
@@ -193,11 +236,13 @@ cannot write files outside the intended project directory.
   artifacts that fail validation and MUST surface (log or return)
   the count of skipped invalid files, so a directory of corrupt
   envelopes is distinguishable from an empty one.
-- **FR-011** Cross-agent consumers of envelopes (`internal/metrics/collect_divisor.go`,
-  `internal/metrics/collect_mutimind.go`, `internal/metrics/collect_gaze.go`,
-  any other `ReadEnvelope` callers) MUST receive the validation
+- **FR-011** Consumers of envelopes, once enumerated at plan time
+  (none exist in-repo today; the cross-agent consumers named in
+  #561 do not exist — see Background), MUST receive the validation
   error and fail closed for the affected artifact rather than
-  consuming it.
+  consuming it. Call-site enumeration MUST happen as the first
+  implementation step, and any caller discovered elsewhere in the
+  workspace (sibling clones) MUST be enumerated too.
 - **FR-012** Validation failures MUST NOT panic and MUST NOT write
   partial/repaired envelopes.
 
@@ -206,9 +251,11 @@ cannot write files outside the intended project directory.
 - **FR-013** The gateway MUST validate `opts.ProjectDir` (and any
   derived path components) before joining: reject `..` components,
   resolve symlinks, and require the result to exist and be a
-  directory. Reuse the `metrics/security.go` `ValidateProjectPath`
-  pattern or extract a shared helper; do not duplicate divergent
-  implementations.
+  directory. The referenced `metrics/security.go`
+  `ValidateProjectPath` does not exist in this tree; implement a
+  shared `ValidateProjectPath`-shaped helper (in `internal/textutil`
+  or a dedicated package) rather than duplicating divergent
+  implementations per call site.
 - **FR-014** The validation MUST run before any path is constructed
   for file writes (log file, and any same-pattern paths in the
   gateway), not after.
